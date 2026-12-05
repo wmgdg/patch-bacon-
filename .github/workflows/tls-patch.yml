@@ -1,1 +1,109 @@
+name: Patch TLS 1.2 into BaconReader
 
+on:
+  workflow_dispatch:
+  push:
+    paths:
+      - 'input.apk'
+      - 'tlspatch/**'
+      - '.github/workflows/tls-patch.yml'
+
+jobs:
+  patch:
+    runs-on: ubuntu-latest
+    env:
+      INPUT_APK: input.apk
+      OUTPUT_NAME: BaconReader-tls12.apk
+      BC_VER: "1.70"
+      APKTOOL_VER: "2.9.3"
+      BT_VER: "34.0.0"
+      PLATFORM: android-34
+
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: '17'
+
+      - name: Android SDK
+        run: |
+          set +o pipefail
+          SDKM="$ANDROID_HOME/cmdline-tools/latest/bin/sdkmanager"
+          yes | "$SDKM" --licenses > /dev/null
+          "$SDKM" "build-tools;${BT_VER}" "platforms;${PLATFORM}" > /dev/null
+          echo "BTDIR=$ANDROID_HOME/build-tools/${BT_VER}" >> "$GITHUB_ENV"
+          echo "AJAR=$ANDROID_HOME/platforms/${PLATFORM}/android.jar" >> "$GITHUB_ENV"
+          echo "LEGACY=$ANDROID_HOME/platforms/${PLATFORM}/optional/org.apache.http.legacy.jar" >> "$GITHUB_ENV"
+
+      - name: Download apktool / Bouncy Castle / CA bundle
+        run: |
+          mkdir -p tools libs
+          curl -fsSL -o tools/apktool.jar \
+            "https://github.com/iBotPeaches/Apktool/releases/download/v${APKTOOL_VER}/apktool_${APKTOOL_VER}.jar"
+          for a in bcprov bctls bcpkix bcutil; do
+            curl -fsSL -o "libs/$a.jar" \
+              "https://repo1.maven.org/maven2/org/bouncycastle/$a-jdk15on/${BC_VER}/$a-jdk15on-${BC_VER}.jar"
+            zip -q -d "libs/$a.jar" 'META-INF/*' || true   # 署名とmodule-infoを除去
+          done
+          curl -fsSL -o tools/cacert.pem https://curl.se/ca/cacert.pem
+
+      - name: Build TLS helper dex (javac + R8)
+        run: |
+          mkdir -p build/src/tlscompat build/classes build/helper
+          cp tlspatch/src/tlscompat/*.java build/src/tlscompat/
+          python3 tlspatch/gen_roots.py tools/cacert.pem build/src/tlscompat/Roots.java
+          CP="$LEGACY:libs/bcprov.jar:libs/bctls.jar:libs/bcpkix.jar:libs/bcutil.jar"
+          javac -nowarn -encoding UTF-8 -source 8 -target 8 \
+            -bootclasspath "$AJAR" -cp "$CP" -d build/classes build/src/tlscompat/*.java
+          (cd build/classes && jar cf ../helper.jar .)
+          java -cp "$BTDIR/lib/d8.jar" com.android.tools.r8.R8 --release --min-api 9 \
+            --pg-conf tlspatch/r8-rules.pro --lib "$AJAR" --lib "$LEGACY" \
+            --output build/helper build/helper.jar libs/*.jar
+          ls -la build/helper
+
+      - name: Decode and patch smali
+        run: |
+          java -jar tools/apktool.jar d -r -f -o build/dec "$INPUT_APK"
+          python3 tlspatch/patch_smali.py build/dec
+          java -jar tools/apktool.jar b -o build/stage.apk build/dec
+
+      - name: Merge helper into classes.dex
+        run: |
+          mkdir -p build/x build/merged
+          unzip -o -q build/stage.apk classes.dex -d build/x
+          java -cp "$BTDIR/lib/d8.jar" com.android.tools.r8.D8 --release --min-api 9 \
+            --lib "$AJAR" --lib "$LEGACY" --output build/merged \
+            build/x/classes.dex build/helper/classes.dex
+          if [ -e build/merged/classes2.dex ]; then
+            echo "::error::64Kメソッド上限を超えました(Android 2.3はマルチdex不可)"; exit 1
+          fi
+          ls -la build/x/classes.dex build/merged/classes.dex
+          cp build/stage.apk build/unsigned.apk
+          zip -q -d build/unsigned.apk 'META-INF/*' || true
+          (cd build/merged && zip -q -X ../unsigned.apk classes.dex)
+
+      - name: Align and sign (v1署名, minSdk 9)
+        env:
+          KS_B64: ${{ secrets.KEYSTORE_B64 }}
+          KS_PASS: ${{ secrets.KEYSTORE_PASS }}
+          KS_ALIAS: ${{ secrets.KEY_ALIAS }}
+        run: |
+          if [ -n "$KS_B64" ]; then
+            echo "$KS_B64" | base64 -d > build/ks.jks
+          else
+            echo "::warning::KEYSTORE_B64 未設定のため使い捨て鍵で署名します(毎回署名が変わるので上書きインストール不可)"
+            KS_PASS=android; KS_ALIAS=patch
+            keytool -genkeypair -keystore build/ks.jks -storepass "$KS_PASS" -keypass "$KS_PASS" \
+              -alias "$KS_ALIAS" -keyalg RSA -keysize 2048 -validity 10000 -dname "CN=tls-patch"
+          fi
+          "$BTDIR/zipalign" -f -p 4 build/unsigned.apk build/aligned.apk
+          "$BTDIR/apksigner" sign --ks build/ks.jks --ks-pass "pass:$KS_PASS" --key-pass "pass:$KS_PASS" \
+            --ks-key-alias "$KS_ALIAS" --min-sdk-version 9 --out "build/$OUTPUT_NAME" build/aligned.apk
+          "$BTDIR/apksigner" verify --min-sdk-version 9 -v "build/$OUTPUT_NAME"
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: baconreader-tls12
+          path: build/${{ env.OUTPUT_NAME }}
