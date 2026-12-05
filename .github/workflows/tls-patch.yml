@@ -18,6 +18,7 @@ jobs:
       APKTOOL_VER: "2.9.3"
       BT_VER: "34.0.0"
       PLATFORM: android-34
+      STORY_CLASS: StoryDetail   # is_self 判定を緩めるクラス名(正規表現)
 
     steps:
       - uses: actions/checkout@v4
