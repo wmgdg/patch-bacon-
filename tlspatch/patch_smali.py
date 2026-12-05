@@ -15,6 +15,14 @@
   (isSelf() 等のgetter / is_self 等のbooleanフィールド / JSONObject.optBoolean("is_self"))を
   StoryFix.showBody(isSelf, obj) 経由にし、「is_self || selftext が空でない」にする
 
+[画像ホスト]
+- "imgur.com" の文字列定数を持つメソッド内の String 比較
+  (contains / startsWith / endsWith / indexOf / equals / equalsIgnoreCase)を MediaHost 経由にし、
+  i.redd.it / preview.redd.it の URL も imgur と同じ分岐に入るようにする
+- MEDIA_REPLACE(例 "qkme.me,livememe.com")を指定すると、そのドメインを含む文字列定数の
+  ドメイン部分を i.redd.it に書き換える(既定は空 = 書き換えない)
+- 古い画像ホストの文字列がどこにあるかをログに一覧表示する
+
 使い方: patch_smali.py <apktool出力ディレクトリ>
 """
 import os
@@ -64,6 +72,24 @@ JSON_REPL = {
     JSON + "->optBoolean(" + STR + "Z)Z": SF + "->optBoolean(" + JSON + STR + "Z)Z",
     JSON + "->getBoolean(" + STR + ")Z": SF + "->getBoolean(" + JSON + STR + ")Z",
 }
+
+MH = "Ltlscompat/MediaHost;"
+OBJ = "Ljava/lang/Object;"
+CS = "Ljava/lang/CharSequence;"
+STRCLS = "Ljava/lang/String;"
+MEDIA_REPL = {
+    STRCLS + "->contains(" + CS + ")Z": MH + "->contains(" + STRCLS + CS + ")Z",
+    STRCLS + "->startsWith(" + STR + ")Z": MH + "->startsWith(" + STRCLS + STR + ")Z",
+    STRCLS + "->endsWith(" + STR + ")Z": MH + "->endsWith(" + STRCLS + STR + ")Z",
+    STRCLS + "->indexOf(" + STR + ")I": MH + "->indexOf(" + STRCLS + STR + ")I",
+    STRCLS + "->equals(" + OBJ + ")Z": MH + "->equals(" + STRCLS + OBJ + ")Z",
+    STRCLS + "->equalsIgnoreCase(" + STR + ")Z": MH + "->equalsIgnoreCase(" + STRCLS + STR + ")Z",
+}
+CONST_STR = re.compile(r'^(\s*const-string(?:/jumbo)?\s+\w+,\s*)"(.*)"\s*$')
+IMGUR = re.compile(r"imgur\.com", re.I)
+OLD_HOSTS = re.compile(r"imgur\.com|qkme\.me|quickmeme|livememe|memecrunch|minus\.com|tinypic|photobucket", re.I)
+MEDIA_REPLACE = [h.strip() for h in os.environ.get("MEDIA_REPLACE", "").split(",") if h.strip()]
+host_report = []
 
 SELF_NAME = re.compile(r"^(?:m_?)?(?:get_?)?_?is_?self$", re.I)   # is_self, isSelf, getIsSelf, mIsSelf ...
 
@@ -151,18 +177,37 @@ for p in files:
     elif cls in acts:
         oncreate_sig = "onCreate(Landroid/os/Bundle;)V"
 
+    # "imgur.com" を含むメソッドの開始行を先に調べる
+    imgur_methods = set()
+    start = None
+    for i, l in enumerate(lines):
+        t = l.strip()
+        if t.startswith(".method"):
+            start = i
+        elif t.startswith(".end method"):
+            start = None
+        else:
+            m = CONST_STR.match(l)
+            if m and start is not None:
+                if IMGUR.search(m.group(2)):
+                    imgur_methods.add(start)
+                if OLD_HOSTS.search(m.group(2)):
+                    host_report.append("%s %s  \"%s\"" % (cls, lines[start].strip().split()[-1], m.group(2)))
+
     out = []
     helpers = {}        # (kind, ref) -> helper method name
     method = ""
+    in_imgur = False
     want_init = False
     ann_depth = 0
     pending_indent = None
     dirty = False
 
-    for line in lines:
+    for idx, line in enumerate(lines):
         s = line.strip()
         if s.startswith(".method"):
             method = s
+            in_imgur = idx in imgur_methods
             want_init = bool(oncreate_sig) and s.endswith(" " + oncreate_sig) \
                 and " abstract " not in s + " " and " native " not in s + " "
             ann_depth = 0
@@ -193,6 +238,20 @@ for p in files:
             if s and not s.startswith(".line") and not s.startswith("#"):
                 pending_indent = None
 
+        # ---- 古い画像ホストの文字列を i.redd.it に書き換え(MEDIA_REPLACE 指定時のみ) ----
+        if MEDIA_REPLACE:
+            m = CONST_STR.match(line)
+            if m:
+                val = m.group(2)
+                for h in MEDIA_REPLACE:
+                    if h.lower() in val.lower():
+                        val = re.sub(r"(?:[\w-]+\.)*" + re.escape(h), "i.redd.it", val, flags=re.I)
+                if val != m.group(2):
+                    out.append('%s"%s"' % (m.group(1), val))
+                    dirty = True
+                    bump("const-string -> i.redd.it")
+                    continue
+
         # ---- StoryDetail: is_self のフィールド読み出し ----
         if story:
             m = IGET_BOOL.match(line)
@@ -213,6 +272,12 @@ for p in files:
                 out.append("%sinvoke-static%s {%s}, %s" % (indent, rng or "", regs, REPL[ref]))
                 dirty = True
                 bump(ref.split("->")[1].split("(")[0])
+                continue
+
+            if in_imgur and ref in MEDIA_REPL and kind == "virtual":
+                out.append("%sinvoke-static%s {%s}, %s" % (indent, rng or "", regs, MEDIA_REPL[ref]))
+                dirty = True
+                bump("imgur check String." + ref.split("->")[1].split("(")[0])
                 continue
 
             if story:
@@ -285,5 +350,10 @@ if not stats:
     print("::warning::フック対象の呼び出しが1つも見つかりませんでした")
 if not any(k.startswith("StoryDetail") for k in stats):
     print("::warning::StoryDetail の is_self 判定が見つかりませんでした(難読化されている可能性)")
+print("---- 古い画像ホストの文字列 (%d) ----" % len(host_report))
+for r in host_report:
+    print("  " + r)
+if not any(k.startswith("imgur check") for k in stats):
+    print("::warning::imgur.com の判定に使われる String 比較が見つかりませんでした(正規表現やUri比較の可能性)")
 for k in sorted(stats):
     print("patched %-50s x%d" % (k, stats[k]))

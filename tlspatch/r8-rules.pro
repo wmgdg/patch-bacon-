@@ -2,6 +2,9 @@
 -keep class tlscompat.TlsCompat {
     public static <methods>;
 }
+-keep class tlscompat.MediaHost {
+    public static <methods>;
+}
 -keep class tlscompat.StoryFix {
     public static <methods>;
 }
