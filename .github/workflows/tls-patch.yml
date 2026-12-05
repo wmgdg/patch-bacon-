@@ -37,17 +37,48 @@ jobs:
           echo "AJAR=$ANDROID_HOME/platforms/${PLATFORM}/android.jar" >> "$GITHUB_ENV"
           echo "LEGACY=$ANDROID_HOME/platforms/${PLATFORM}/optional/org.apache.http.legacy.jar" >> "$GITHUB_ENV"
 
-      - name: Download apktool / Bouncy Castle / CA bundle
+      - name: Cache downloads
+        uses: actions/cache@v4
+        with:
+          path: |
+            tools/apktool.jar
+            dl
+          key: dl-${{ env.APKTOOL_VER }}-bc${{ env.BC_VER }}
+
+      - name: Download apktool / Bouncy Castle
         run: |
-          mkdir -p tools libs
-          curl -fsSL -o tools/apktool.jar \
+          mkdir -p tools libs dl
+          # 429(混雑)などのときは待って再試行し、だめなら次のミラーへ
+          fetch() {
+            out="$1"; shift
+            [ -s "$out" ] && { echo "cached: $out"; return 0; }
+            for url in "$@"; do
+              echo "GET $url"
+              if curl -fsSL --retry 6 --retry-all-errors --retry-delay 10 \
+                   -A "Mozilla/5.0 (GitHub Actions)" -o "$out.tmp" "$url"; then
+                mv "$out.tmp" "$out"; return 0
+              fi
+              sleep 5
+            done
+            echo "::error::download failed: $out"; return 1
+          }
+          fetch tools/apktool.jar \
             "https://github.com/iBotPeaches/Apktool/releases/download/v${APKTOOL_VER}/apktool_${APKTOOL_VER}.jar"
           for a in bcprov bctls bcpkix bcutil; do
-            curl -fsSL -o "libs/$a.jar" \
-              "https://repo1.maven.org/maven2/org/bouncycastle/$a-jdk15on/${BC_VER}/$a-jdk15on-${BC_VER}.jar"
+            p="org/bouncycastle/$a-jdk15on/${BC_VER}/$a-jdk15on-${BC_VER}.jar"
+            fetch "dl/$a.jar" \
+              "https://maven-central.storage-download.googleapis.com/maven2/$p" \
+              "https://repo.maven.apache.org/maven2/$p" \
+              "https://repo1.maven.org/maven2/$p"
+            cp "dl/$a.jar" "libs/$a.jar"
             zip -q -d "libs/$a.jar" 'META-INF/*' || true   # 署名とmodule-infoを除去
           done
-          curl -fsSL -o tools/cacert.pem https://curl.se/ca/cacert.pem
+
+      - name: CA bundle (runner's Mozilla bundle, no download)
+        run: |
+          # ubuntu の ca-certificates パッケージ = Mozilla のルート証明書一覧
+          cp /etc/ssl/certs/ca-certificates.crt tools/cacert.pem
+          grep -c 'BEGIN CERTIFICATE' tools/cacert.pem
 
       - name: Build TLS helper dex (javac + R8)
         run: |
