@@ -19,6 +19,7 @@ jobs:
       BT_VER: "34.0.0"
       PLATFORM: android-34
       STORY_CLASS: StoryDetail   # is_self 判定を緩めるクラス名(正規表現)
+      MEDIA_REPLACE: ""          # 例 "qkme.me,livememe.com" で、その文字列を i.redd.it に書き換え
 
     steps:
       - uses: actions/checkout@v4
